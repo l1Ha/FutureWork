@@ -285,7 +285,10 @@ class MultimodalFusionEngine:
             confidence = min(1.0, confidence * (1.0 + self.agreement_bonus * len(agreeing)))
 
         if conflicting:
-            confidence = max(0.05, confidence - self.conflict_penalty * len(conflicting))
+            # 冲突惩罚用乘法而非减法——推导见 ARCHITECTURE.md「证据融合的
+            # 概率推导」：log-odds 空间里冲突是可乘的似然比收缩，
+            # 减法会随冲突数量线性坍缩到下限，乘法则保持相对结构。
+            confidence = max(0.05, confidence * (1.0 - self.conflict_penalty) ** len(conflicting))
         if frame.environment_noise_level > 0.5 and speech:
             confidence *= 1.0 - 0.4 * frame.environment_noise_level
             rationale.append("环境噪声高 → 语音置信度额外衰减")
@@ -380,30 +383,10 @@ class MultimodalFusionEngine:
         )
 
 
-_AFFIRM_WORDS = (
-    "是", "对", "好", "可以", "行", "嗯", "确认", "确定", "没错", "同意", "yes", "ok", "okay", "confirm", "sure", "do it",
-)
-_DENY_WORDS = (
-    "不", "别", "停", "取消", "撤销", "不要", "算了", "错", "no", "stop", "cancel", "undo", "don't", "never",
-)
-
-
-def _polarity_of(text: str) -> Optional[str]:
-    """判定语义极性（肯定/否定），用于点头摇头仲裁。"""
-    if not text:
-        return None
-    lowered = text.lower()
-    affirm = any(word in lowered for word in _AFFIRM_WORDS)
-    deny = any(word in lowered for word in _DENY_WORDS)
-    if affirm and not deny:
-        return "affirm"
-    if deny and not affirm:
-        return "deny"
-    if affirm and deny:
-        # "不要" 里含"不"，"不"也命中否定词；此处的双重命中通常意味着
-        # 转折句（如"不好"），保守判定为歧义。
-        return None
-    return None
+# 极性检测词表已收敛到 cognition/lexicon.py 单一来源：
+# 融合层的点头/摇头仲裁与安全闸门的授权判定共用同一套语义基准，
+# 避免历史上"融合层认为肯定、闸门层认为不明确"的分叉。
+from futurework.cognition.lexicon import polarity_of as _polarity_of
 
 
 def _dominant_gesture(gestures: Sequence[HandGestureSignal]) -> Optional[HandGestureSignal]:

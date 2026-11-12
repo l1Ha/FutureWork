@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
+from futurework.cognition.lexicon import is_affirmation as _lex_affirm
+from futurework.cognition.lexicon import is_denial as _lex_deny
 from futurework.resilience.errors import ErrorCategory, classify_exception
 from futurework.resilience.undo import Compensation
 from futurework.types import SafetyLevel, ToolCommand
@@ -131,24 +133,18 @@ class SafetyGate:
 
         接受口头肯定、点头、捏合三种方式——这正是"像人一样交流"：
         人不会在电脑前点击"确定"，而是说"嗯"或者点点头。
+        整句匹配词表收敛到 cognition/lexicon.py 单一来源。
         """
         if nod or pinch:
             return True
-        text = (speech_text or "").strip().lower().rstrip("。.!！")
-        affirmations = {
-            "是", "对", "好", "行", "嗯", "确认", "确定", "可以", "没错", "同意", "就这样", "执行", "继续",
-            "yes", "ok", "okay", "sure", "confirm", "do it", "go ahead", "proceed",
-        }
-        return text in affirmations
+        return _lex_affirm(speech_text or "")
 
     @staticmethod
     def modal_denials(speech_text: str = "", shake: bool = False) -> bool:
-        """判断用户是否表达了拒绝。"""
+        """判断用户是否表达了拒绝。词表单一来源，同 :meth:`modal_affirmations`。"""
         if shake:
             return True
-        text = (speech_text or "").strip().lower().rstrip("。.!！")
-        denials = {"不", "不是", "不", "不用", "不要", "别", "不行", "算了", "取消", "停", "no", "nope", "stop", "cancel"}
-        return text in denials
+        return _lex_deny(speech_text or "")
 
 
 @dataclass

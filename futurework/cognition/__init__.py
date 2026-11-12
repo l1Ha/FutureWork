@@ -11,6 +11,15 @@ from futurework.cognition.compound import (
     split_respecting_quotes,
 )
 from futurework.cognition.dialogue import Clarification, DialogueManager, DialogueState
+from futurework.cognition.lexicon import (
+    AFFIRM_EXACT,
+    AFFIRM_WORDS,
+    DENY_EXACT,
+    DENY_WORDS,
+    is_affirmation,
+    is_denial,
+    polarity_of,
+)
 from futurework.cognition.intent import (
     IntentParser,
     IntentRule,
@@ -33,4 +42,11 @@ __all__ = [
     "detect_correction",
     "split_compound",
     "split_respecting_quotes",
+    "AFFIRM_EXACT",
+    "AFFIRM_WORDS",
+    "DENY_EXACT",
+    "DENY_WORDS",
+    "is_affirmation",
+    "is_denial",
+    "polarity_of",
 ]
