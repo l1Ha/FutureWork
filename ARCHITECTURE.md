@@ -108,8 +108,8 @@ $$\bar c' - \bar c = \frac{w'}{W + w'}\,(c' - \bar c)$$
 $$P(\mathbf r \mid I=+) = \prod_m c_m^{[r_m=+]}\,(1-c_m)^{[r_m=-]}, \qquad
 P(\mathbf r \mid I=-) = \prod_m c_m^{[r_m=-]}\,(1-c_m)^{[r_m=+]}$$
 
-取先验 odds $=1$（无信息先验：先验已由基准证人自己表达，再叠加会重复
-计数），后验 odds 等于似然比：
+取无信息先验（odds $=1$）：这样单名校准证人的后验恰好等于它的可靠度，
+再叠加任何基础率都会破坏这一点。后验 odds 等于似然比：
 
 $$\frac{P(I=+\mid \mathbf r)}{P(I=-\mid \mathbf r)} = \prod_m \left(\frac{c_m}{1-c_m}\right)^{\sigma_m},
 \qquad \sigma_m = \begin{cases}+1, & r_m = +\\ -1, & r_m = -\end{cases}$$
