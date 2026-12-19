@@ -9,14 +9,20 @@
 1. **同意**   —— 语音"是" + 点头 → 高置信确认；
 2. **拒绝**   —— 语音"好" + 摇头 → 冲突，置信度下调并追问；
 3. **注意力** —— 视线离开屏幕 + 情绪低 → 暂停执行，避免打扰。
+
+置信度是**独立证人模型**下的后验概率 P(基准读数正确 | 各通道读数)：
+每个给出极性读数的通道（语音语义、点头/摇头、肯定/否定手势）按自身
+可靠度提供证据，证据在 log-odds 空间相加。完整推导见 ARCHITECTURE.md
+「证据融合的概率推导」。
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Deque, List, Optional, Sequence, Tuple
 
 from futurework.types import (
     EmotionType,
@@ -31,14 +37,20 @@ from futurework.types import (
     SpeechSignal,
 )
 
-# 各模态的基础权重：语音是显性意图主通道，视线/手势提供隐式锚点
-DEFAULT_WEIGHTS: Dict[ModalityType, float] = {
-    ModalityType.SPEECH: 0.45,
-    ModalityType.GESTURE: 0.2,
-    ModalityType.FACIAL: 0.08,
-    ModalityType.GAZE: 0.15,
-    ModalityType.HEAD_POSE: 0.12,
-}
+# 任何通道的可靠度上限。logit(1) 是无穷大——若允许 c=1，一个自称完美的
+# 语音通道会让任何反驳在数值上消失（+∞ − 2.94 仍是 +∞）。检测器自报的
+# 置信度再高也不是 100%，封顶保证相反证据总能留下痕迹。
+MAX_RELIABILITY = 0.99
+
+# 低于掷硬币的证人没有证据。检测器报低置信的含义是"我不确定"而不是
+# "我说反了"，所以不取反向证据，而是取零证据。
+MIN_WITNESS_RELIABILITY = 0.5
+
+# 手势的语义极性：捏合/点赞是肯定证词，握拳/拇指向下是否定证词。
+# 张开手掌不是极性证词，而是凌驾于一切之上的停止信号。
+_AFFIRM_GESTURES = (GestureType.PINCH, GestureType.THUMBS_UP)
+_DENY_GESTURES = (GestureType.THUMBS_DOWN, GestureType.FIST)
+_STOP_GESTURES = (GestureType.PALM_STOP, GestureType.OPEN_PALM)
 
 
 @dataclass
@@ -55,6 +67,9 @@ class FusedSignal:
     requires_confirmation: bool = False
     ambiguity_score: float = 0.0
     rationale: List[str] = field(default_factory=list)
+    # 手势对意图的修正结论（"stop" / "confirm" / "undo"）。认知层直接读这个
+    # 字段，而不是去理由文本里找关键词——文案一改，协议就断。
+    gesture_hint: Optional[str] = None
 
     def explain(self) -> str:
         used = "+".join(m.value for m in self.modalities_used)
@@ -117,9 +132,64 @@ class WorkingMemory:
             self._items.popleft()
 
 
+# ---------------------------------------------------------------------------
+# 独立证人模型：纯函数，推导与数值锚点见 ARCHITECTURE.md / 测试
+# ---------------------------------------------------------------------------
+def witness_log_odds(reliability: float, *, primary: bool = False) -> float:
+    """
+    一名证人的证据强度 = logit(可靠度)。
+
+    :param reliability: 通道自报的置信度，假定已校准（0.95 = 95% 的时候读数正确）
+    :param primary: 是否为首个读数。首个读数的可靠度低于 0.5 时照实计入——
+        ASR 只有 30% 把握听到的"是"，就该是 0.3 的置信度；其余证人低于
+        0.5 则视为无证据。
+    """
+    low = 1e-6 if primary else MIN_WITNESS_RELIABILITY
+    clipped = min(MAX_RELIABILITY, max(low, min(1.0, max(0.0, reliability))))
+    return math.log(clipped / (1.0 - clipped))
+
+
+def witness_confidence(witnesses: Sequence[Tuple[str, float]]) -> float:
+    """
+    独立证人模型下，**基准读数（首项）为真**的概率。
+
+    :param witnesses: ``[("affirm" | "deny", 可靠度), ...]``，按证词优先序排列。
+        证据在 log-odds 空间相加：与基准读数同向的证人取正号，反向取负号。
+        只有一名证人时结果恰等于它的可靠度（校准保持）。
+
+    基准是"首项读数是否正确"而不是"用户是否肯定"：否则一句 0.96 可靠的
+    "不要"会得到 0.04 的置信度——系统明明很确定用户在否定。
+
+    推导见 ARCHITECTURE.md「证据融合的概率推导」。
+    """
+    if not witnesses:
+        return 0.0
+    reference = witnesses[0][0]
+    log_odds = 0.0
+    for index, (polarity, reliability) in enumerate(witnesses):
+        weight = witness_log_odds(reliability, primary=index == 0)
+        log_odds += weight if polarity == reference else -weight
+    return _sigmoid(log_odds)
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
+
+
+def _speech_reliability(confidence: float, noise: float) -> float:
+    """语音证人的可靠度：自报置信度封顶后，再按环境噪声折损。"""
+    reliability = min(MAX_RELIABILITY, confidence) * (1.0 - 0.3 * noise)
+    if noise > 0.5:
+        reliability *= 1.0 - 0.4 * noise
+    return max(0.0, reliability)
+
+
 class MultimodalFusionEngine:
     """
-    多模态融合引擎：置信度加权 + 冲突仲裁 + 锚点解析。
+    多模态融合引擎：独立证人后验 + 冲突仲裁 + 锚点解析。
 
     使用方式::
 
@@ -131,18 +201,8 @@ class MultimodalFusionEngine:
         fused = engine.fuse(frame)
     """
 
-    def __init__(
-        self,
-        weights: Optional[Dict[ModalityType, float]] = None,
-        *,
-        conflict_penalty: float = 0.25,
-        attention_gate: float = 0.35,
-        agreement_bonus: float = 0.12,
-    ) -> None:
-        self.weights = dict(weights or DEFAULT_WEIGHTS)
-        self.conflict_penalty = conflict_penalty
+    def __init__(self, *, attention_gate: float = 0.35) -> None:
         self.attention_gate = attention_gate
-        self.agreement_bonus = agreement_bonus
         self.memory = WorkingMemory()
         self._frames: Deque[MultimodalFrame] = deque(maxlen=64)
         self._alerted_low_attention = False
@@ -185,67 +245,108 @@ class MultimodalFusionEngine:
         1. **安全优先**：手掌/握拳等停止手势无条件覆盖语音；
         2. **显性优先**：语音为最终意图的骨架，其余模态只做增强与锚定；
         3. **冲突降权**：点头 vs 摇头、肯定词 vs 否定词同时出现 → 降权并追问。
+
+        置信度 = 独立证人后验。只有**带极性的读数**才是证词：视线、表情等
+        通道的置信度说明的是"看得有多准"，与"用户是否肯定"无关，因此
+        不参与后验——把一个中立的 0.95 头姿平均进来会凭空改变对所说
+        内容的确信度，那正是加权平均的根本缺陷。
         """
         used: List[ModalityType] = []
         agreeing: List[ModalityType] = []
         conflicting: List[ModalityType] = []
         rationale: List[str] = []
-        weighted_sum = 0.0
-        weight_total = 0.0
+        gesture_hint: Optional[str] = None
 
-        # ---- 语音：意图骨架 -------------------------------------------
+        # readings：本帧全部极性读数（按优先序），首项是协同/冲突的判定基准。
+        # evidence：其中计入后验的证词。
+        readings: List[Tuple[str, float]] = []
+        evidence: List[Tuple[str, float]] = []
+
+        # ---- 语音：意图骨架 + 基准读数 ---------------------------------
         speech = frame.speech
         speech_polarity = _polarity_of(speech.transcript) if speech else None
-        if speech and speech.is_final:
+        noise = frame.environment_noise_level
+        speech_is_reading = bool(speech and speech.is_final and speech.transcript.strip())
+        if speech_is_reading:
             used.append(ModalityType.SPEECH)
-            eff_conf = speech.confidence * (1.0 - 0.3 * frame.environment_noise_level)
-            weighted_sum += self.weights[ModalityType.SPEECH] * eff_conf
-            weight_total += self.weights[ModalityType.SPEECH]
+            reliability = _speech_reliability(speech.confidence, noise)
+            if speech_polarity:
+                readings.append((speech_polarity, reliability))
+                evidence.append((speech_polarity, reliability))
+            else:
+                # 无极性的普通指令：单个读数的后验就是它自身的可靠度
+                # （sigmoid(logit(c)) = c），极性符号此时没有意义。
+                # 它只进 evidence、不进 readings——否则后面的点头会与这个
+                # 占位极性"协同"，凭空报出一次印证。
+                evidence.append(("affirm", reliability))
             if speech.energy > 0.9:
-                rationale.append("语音语气强调，置信度上调")
+                rationale.append("语音语气强调")
+            if noise > 0.5:
+                rationale.append("环境噪声高 → 语音置信度额外衰减")
+        elif speech and speech.energy > 0.9:
+            rationale.append("语音语气强调")
+
+        # 语音读数存在但本身没有极性（普通指令）时，身体证词只互相判定，
+        # 不计入后验：手势/头姿说明不了"话有没有听对"。
+        body_is_evidence = not speech_is_reading or speech_polarity is not None
+
+        def _witness(modality: ModalityType, polarity: str, reliability: float) -> str:
+            """登记一名身体证词，返回它与基准读数的关系：agree / conflict / ""。"""
+            relation = ""
+            if readings:
+                relation = "agree" if polarity == readings[0][0] else "conflict"
+                (agreeing if relation == "agree" else conflicting).append(modality)
+            readings.append((polarity, reliability))
+            if body_is_evidence:
+                evidence.append((polarity, reliability))
+            return relation
 
         # ---- 头部姿态：点头/摇头与语音极性的一致性 -------------------
         pose = frame.head_pose
         if pose:
             used.append(ModalityType.HEAD_POSE)
-            weighted_sum += self.weights[ModalityType.HEAD_POSE] * pose.confidence
-            weight_total += self.weights[ModalityType.HEAD_POSE]
             if pose.nod and pose.shake:
                 # 点头与摇头同时出现 = 用户自己也在犹豫。
                 # 这必须优先于任何语义匹配被检出——否则"点头"分支会先命中，
                 # 把明显的动摇当成赞同，系统就会在人还没拿定时动手。
+                # 自相矛盾的读数不是证词：它不提供极性证据，只触发停手。
                 conflicting.append(ModalityType.HEAD_POSE)
                 rationale.append("点头与摇头同时出现 → 你似乎还在犹豫，我先不动手")
-            elif pose.nod and speech_polarity == "affirm":
-                agreeing.append(ModalityType.HEAD_POSE)
-                rationale.append("点头与肯定语义一致 → 确认")
-            elif pose.nod and speech_polarity == "deny":
-                conflicting.append(ModalityType.HEAD_POSE)
-                rationale.append("点头与否定语义冲突 → 需要澄清")
-            elif pose.shake and speech_polarity == "deny":
-                agreeing.append(ModalityType.HEAD_POSE)
-                rationale.append("摇头与否定语义一致 → 取消")
-            elif pose.shake and speech_polarity == "affirm":
-                conflicting.append(ModalityType.HEAD_POSE)
-                rationale.append("摇头与肯定语义冲突 → 需要澄清")
+            elif pose.nod:
+                relation = _witness(ModalityType.HEAD_POSE, "affirm", pose.confidence)
+                if relation == "agree":
+                    rationale.append("点头与肯定语义一致 → 确认")
+                elif relation == "conflict":
+                    rationale.append("点头与否定语义冲突 → 需要澄清")
+            elif pose.shake:
+                relation = _witness(ModalityType.HEAD_POSE, "deny", pose.confidence)
+                if relation == "agree":
+                    rationale.append("摇头与否定语义一致 → 取消")
+                elif relation == "conflict":
+                    rationale.append("摇头与肯定语义冲突 → 需要澄清")
 
         # ---- 手势：指令覆盖与修饰 -------------------------------------
-        gestures = frame.gestures
-        dominant = _dominant_gesture(gestures)
+        dominant = _dominant_gesture(frame.gestures)
         if dominant:
             used.append(ModalityType.GESTURE)
-            weighted_sum += self.weights[ModalityType.GESTURE] * dominant.confidence
-            weight_total += self.weights[ModalityType.GESTURE]
-            if dominant.gesture in (GestureType.PALM_STOP, GestureType.OPEN_PALM):
+            if dominant.gesture in _STOP_GESTURES:
+                gesture_hint = "stop"
                 rationale.append("张开手掌 → 安全停止信号，优先级最高")
-            elif dominant.gesture in (GestureType.PINCH, GestureType.THUMBS_UP):
-                if speech_polarity == "affirm":
-                    agreeing.append(ModalityType.GESTURE)
-                    rationale.append("捏合/点赞与语音肯定一致")
-            elif dominant.gesture in (GestureType.THUMBS_DOWN, GestureType.FIST):
-                if speech_polarity == "deny":
-                    agreeing.append(ModalityType.GESTURE)
-                    rationale.append("摇头/握拳与语音否定一致")
+            elif dominant.gesture in _AFFIRM_GESTURES or dominant.gesture in _DENY_GESTURES:
+                polarity = "affirm" if dominant.gesture in _AFFIRM_GESTURES else "deny"
+                relation = _witness(ModalityType.GESTURE, polarity, dominant.confidence)
+                if polarity == "affirm":
+                    if relation == "agree":
+                        gesture_hint = "confirm"
+                        rationale.append("捏合/点赞与肯定语义一致 → 确认")
+                    elif relation == "conflict":
+                        rationale.append("捏合/点赞与否定语义冲突 → 需要澄清")
+                else:
+                    if relation == "agree":
+                        gesture_hint = "undo"
+                        rationale.append("握拳/拇指向下与否定语义一致")
+                    elif relation == "conflict":
+                        rationale.append("握拳/拇指向下与肯定语义冲突 → 需要澄清")
             elif dominant.gesture == GestureType.POINT:
                 rationale.append("指向手势提供空间锚点")
 
@@ -253,8 +354,6 @@ class MultimodalFusionEngine:
         gaze = frame.gaze
         if gaze:
             used.append(ModalityType.GAZE)
-            weighted_sum += self.weights[ModalityType.GAZE] * gaze.confidence
-            weight_total += self.weights[ModalityType.GAZE]
             if gaze.fixation_duration_ms > 450:
                 rationale.append("视线停留 → 该区域是注意焦点")
 
@@ -264,8 +363,6 @@ class MultimodalFusionEngine:
         attention = 1.0
         if facial:
             used.append(ModalityType.FACIAL)
-            weighted_sum += self.weights[ModalityType.FACIAL] * facial.confidence
-            weight_total += self.weights[ModalityType.FACIAL]
             affective = facial.primary_emotion
             attention = facial.attention_score
             if affective in (EmotionType.CONFUSED, EmotionType.FRUSTRATED):
@@ -276,22 +373,15 @@ class MultimodalFusionEngine:
             ):
                 agreeing.append(ModalityType.FACIAL)
 
-        # ---- 综合置信度 ------------------------------------------------
-        confidence = weighted_sum / weight_total if weight_total > 0 else 0.0
-
-        # 跨模态相互印证应提升置信度。单纯做加权平均是不够的：新增模态会
-        # 稀释原模态的权重，而"点头 + 说是"恰恰是最强的证据组合，必须加成。
-        if agreeing:
-            confidence = min(1.0, confidence * (1.0 + self.agreement_bonus * len(agreeing)))
-
-        if conflicting:
-            # 冲突惩罚用乘法而非减法——推导见 ARCHITECTURE.md「证据融合的
-            # 概率推导」：log-odds 空间里冲突是可乘的似然比收缩，
-            # 减法会随冲突数量线性坍缩到下限，乘法则保持相对结构。
-            confidence = max(0.05, confidence * (1.0 - self.conflict_penalty) ** len(conflicting))
-        if frame.environment_noise_level > 0.5 and speech:
-            confidence *= 1.0 - 0.4 * frame.environment_noise_level
-            rationale.append("环境噪声高 → 语音置信度额外衰减")
+        # ---- 综合置信度：独立证人后验 --------------------------------
+        if evidence:
+            confidence = witness_confidence(evidence)
+        elif dominant:
+            # 没有任何极性读数，只有一个指令性手势（指向/滑动/张掌）：
+            # 置信度就是该手势识别器的可靠度。
+            confidence = min(MAX_RELIABILITY, dominant.confidence)
+        else:
+            confidence = 0.0  # 没有读数就没有置信度
 
         ambiguity = 0.0
         if conflicting:
@@ -322,6 +412,7 @@ class MultimodalFusionEngine:
             requires_confirmation=requires_confirmation,
             ambiguity_score=round(min(1.0, ambiguity), 3),
             rationale=rationale,
+            gesture_hint=gesture_hint,
         )
         self.memory.remember(_memory_key(frame, fused), fused.confidence)
         return fused

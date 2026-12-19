@@ -10,11 +10,23 @@
 
 两套词表刻意分开维护但放在同一处，避免历史上"改了一处忘了另一处"的
 分叉问题（与 SafetyPolicy/inspect_command 的教训同源）。
+
+极性检测（:func:`polarity_of`）的四步模型：
+
+1. **命中边界**：英文极性词按整词匹配（否则 token→ok、know→no、eyes→yes
+   都会误命中）；中文单字极性词处在已知的非极性复合词里时不算命中
+   （"运行测试"的"行"不是同意，"还是打开吧"的"是"不是肯定）；
+2. **否定辖域**：极性词被否定前缀紧邻修饰则极性翻转，且该前缀被辖域
+   吸收——"别停"里的"别"是在否定"停"，本身不再是一张独立的反对票；
+3. **否定之否定**：固定搭配（"没错""不错"）整体声明为肯定区间；
+4. **混合态一律 None**：把歧义当肯定是安全事故的温床，正负证据
+   同时存在时交由追问。
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # 极性检测词表：子串匹配（融合层点头/摇头仲裁用）
@@ -26,7 +38,7 @@ AFFIRM_WORDS = (
 )
 DENY_WORDS = (
     "不", "别", "停", "取消", "撤销", "不要", "算了", "错", "拒绝", "否",
-    "no", "stop", "cancel", "undo", "don't", "never", "reject",
+    "no", "nope", "stop", "cancel", "undo", "don't", "never", "reject",
 )
 
 # ---------------------------------------------------------------------------
@@ -46,100 +58,139 @@ DENY_EXACT = frozenset({
 _TRAILING_PUNCT = "。.!！,，?？ "
 
 
-# 否定之否定的固定搭配：整体摘除后按肯定处理
+# 否定之否定的固定搭配：整体是一个肯定区间
 # （"没错" = 错的否定 = 对；"not bad"、"不错" 同理）
-_AFFIRM_FIXED = ("没错", "not bad", "没问题", "不错")
+_AFFIRM_FIXED = ("没错", "不错", "没问题", "not bad", "no problem")
 
-# 否定前缀：紧邻极性词时将其翻转
-# （"不好"=否定；"不错"=肯定——翻转必须对称，只做单向会把
-#   "不错"误判成否定）
-_NEG_PREFIXES = ("不", "没", "别", "无", "non-", "un-", "not ")
+# 否定前缀，匹配时取最长（"不要取消"的否定辖域是"不要"整体）。
+# "n't " 覆盖 don't / can't / won't——"don't stop" 是"别停"而不是"停"。
+_NEG_PREFIXES = tuple(sorted((
+    "不要太", "不太", "不怎么", "不那么", "不是很",
+    "不要", "不用", "不必", "不能", "不可", "不会", "不许", "不再", "别再",
+    "not ", "n't ", "non-", "un-",
+    "不", "没", "别", "无", "勿", "莫",
+), key=len, reverse=True))
+
+# 单字极性词的复合词邻居：(左邻字, 右邻字)。任一邻居命中，这个字就
+# 不再是极性词——"特别行"里的"别"是"特别"的一部分，既不是反对票，
+# 也不是在否定后面的"行"。
+_NON_POLARITY_NEIGHBOURS: Dict[str, Tuple[str, str]] = {
+    #        左邻                          右邻
+    "是": ("还但于就正总反倒非仅只明系如实装", "否"),
+    "对": ("面比相绝针校", "应待方话手象偶策着"),
+    "好": ("像爱友正刚最良美偏恰只", "处奇观感像"),
+    "行": ("运执进流通银平同自另横总爬步", "李程政列业距踪为员人区星"),
+    "错": ("交", "误开乱综"),
+    "否": ("是", "则"),
+    "别": ("特区分差类性级告离派判辨", "名墅处人的"),
+}
+
+
+def _compile(word: str) -> re.Pattern:
+    body = re.escape(word)
+    if word.isascii():
+        # 英文按整词匹配；撇号算词的一部分（don't）
+        return re.compile(rf"(?<![a-z']){body}(?![a-z])")
+    return re.compile(body)
+
+
+_PATTERNS: Dict[str, re.Pattern] = {
+    word: _compile(word) for word in (*AFFIRM_WORDS, *DENY_WORDS, *_AFFIRM_FIXED)
+}
+
+
+def _find_all(text: str, word: str) -> List[Tuple[int, int]]:
+    return [m.span() for m in _PATTERNS[word].finditer(text)]
+
+
+def _in_compound(word: str, text: str, start: int, end: int) -> bool:
+    """单字极性词是否处在非极性复合词里（"运行"的"行"）。"""
+    neighbours = _NON_POLARITY_NEIGHBOURS.get(word)
+    if neighbours is None:
+        return False
+    left, right = neighbours
+    return (start > 0 and text[start - 1] in left) or (end < len(text) and text[end] in right)
+
+
+def _neg_prefix(text: str, start: int) -> Optional[str]:
+    """极性词前紧邻的否定前缀（取最长）；不在否定辖域内则返回 None。"""
+    before = text[:start]
+    for prefix in _NEG_PREFIXES:
+        if not before.endswith(prefix):
+            continue
+        # "特别行"：这个"别"是"特别"的一部分，不是否定
+        left = _NON_POLARITY_NEIGHBOURS.get(prefix, ("", ""))[0]
+        if len(before) > len(prefix) and before[-len(prefix) - 1] in left:
+            continue
+        return prefix
+    return None
 
 
 def polarity_of(text: str) -> Optional[str]:
     """
-    判定语句的语义极性（子串匹配 + 对称否定翻转）。
+    判定语句的语义极性（子串匹配 + 否定辖域翻转）。
 
     :returns: ``"affirm"`` / ``"deny"``；无法判定时返回 ``None``。
 
-    语义模型（三步）：
+    四步模型（详见模块文档）：
 
-    1. **否定之否定固定搭配**："没错""不错"按位置声明为肯定区间——
-       是"声明"而非"删除"：区间内的其他命中被跳过，但区间外的
-       对冲证据（"不好但也没错"）仍参与混合判定；
-    2. **对称否定翻转**：极性词命中若被否定前缀（不/没/别/无）紧邻
-       修饰则翻转——"不好"（肯定词+否定）→否定；"不错"（否定词+
-       否定）→肯定。单向翻转会把"不错"误判成否定；
-    3. **剩余统计**：翻转后只剩同向命中则取该极性；正负混存按歧义
+    1. **命中边界**：英文整词匹配；中文单字极性词在复合词里不算命中；
+    2. **否定辖域**：被否定前缀修饰的极性词极性翻转，前缀被吸收而不再是
+       独立证据——"不好"（肯定词被否定）→否定；"别停"（否定词被否定）
+       →肯定；"不好但也没错"里区间外的对冲证据仍参与混合判定；
+    3. **否定之否定**："没错""不错"按位置声明为肯定区间；
+    4. **同权投票**：翻转后只剩同向命中则取该极性；正负混存按歧义
        保守处理（返回 ``None`` 交由追问）。
-
-    把歧义当肯定是安全事故的温床，因此混合态一律 ``None``。
     """
     if not text:
         return None
-    lowered = text.lower()
+    lowered = text.lower().replace("’", "'")
 
-    # ---- 步骤 1：否定之否定固定搭配 → 声明肯定区间 ----
-    affirm_fixed = False
-    claimed: list[tuple[int, int]] = []
-    for fixed in _AFFIRM_FIXED:
-        start = 0
-        while True:
-            idx = lowered.find(fixed, start)
-            if idx == -1:
-                break
-            claimed.append((idx, idx + len(fixed)))
-            start = idx + len(fixed)
-    if claimed:
-        affirm_fixed = True
+    # ---- 步骤 1/3：固定搭配声明肯定区间；收集区间外的命中 ----
+    claimed = [span for fixed in _AFFIRM_FIXED for span in _find_all(lowered, fixed)]
 
     def _claimed(start: int, end: int) -> bool:
         return any(cs < end and start < ce for cs, ce in claimed)
 
-    # ---- 收集区间外所有命中及其位置 ----
-    affirm_hits: list[tuple[int, int]] = []
-    deny_hits: list[tuple[int, int]] = []
-    for word in AFFIRM_WORDS:
-        start = 0
-        while True:
-            idx = lowered.find(word, start)
-            if idx == -1:
-                break
-            if not _claimed(idx, idx + len(word)):
-                affirm_hits.append((idx, idx + len(word)))
-            start = idx + len(word)
-    for word in DENY_WORDS:
-        start = 0
-        while True:
-            idx = lowered.find(word, start)
-            if idx == -1:
-                break
-            if not _claimed(idx, idx + len(word)):
-                deny_hits.append((idx, idx + len(word)))
-            start = idx + len(word)
+    def _collect(words: Tuple[str, ...]) -> List[Tuple[int, int]]:
+        return [
+            (start, end)
+            for word in words
+            for start, end in _find_all(lowered, word)
+            if not _claimed(start, end) and not _in_compound(word, lowered, start, end)
+        ]
 
-    # ---- 步骤 2：对称否定前缀翻转 ----
-    def _negated(start: int) -> bool:
-        prefix = lowered[max(0, start - 2) : start]
-        return bool(prefix) and any(prefix.endswith(p) for p in _NEG_PREFIXES)
+    # ---- 步骤 2：否定辖域 —— 翻转极性并吸收前缀 ----
+    absorbed: List[Tuple[int, int]] = []
+    votes_affirm: List[Tuple[int, int]] = []
+    votes_deny: List[Tuple[int, int]] = []
 
-    pure_affirm: list[tuple[int, int]] = []
-    pure_deny: list[tuple[int, int]] = []
-    for start, end in affirm_hits:
-        (pure_affirm if not _negated(start) else pure_deny).append((start, end))
-    for start, end in deny_hits:
-        (pure_deny if not _negated(start) else pure_affirm).append((start, end))
+    def _cast(same: List[Tuple[int, int]], flipped: List[Tuple[int, int]], start: int, end: int) -> None:
+        prefix = _neg_prefix(lowered, start)
+        if prefix is None:
+            same.append((start, end))
+        else:
+            flipped.append((start, end))
+            absorbed.append((start - len(prefix), start))
 
-    # ---- 步骤 3：统计 ----
-    # 固定搭配的肯定声明与翻转后的命中同权投票：
+    for start, end in _collect(AFFIRM_WORDS):
+        _cast(votes_affirm, votes_deny, start, end)
+    for start, end in _collect(DENY_WORDS):
+        _cast(votes_deny, votes_affirm, start, end)
+
+    def _absorbed(start: int, end: int) -> bool:
+        return any(s < end and start < e for s, e in absorbed)
+
+    # ---- 步骤 4：同权投票 ----
+    # 固定搭配的肯定声明与翻转后的命中同权：
     # "没错"单独出现 → 肯定；"不好但也没错" → 两票对冲 → 歧义
-    affirm_evidence = bool(pure_affirm) or affirm_fixed
-    deny_evidence = bool(pure_deny)
-    if affirm_evidence and deny_evidence:
+    has_affirm = bool(claimed) or any(not _absorbed(*hit) for hit in votes_affirm)
+    has_deny = any(not _absorbed(*hit) for hit in votes_deny)
+    if has_affirm and has_deny:
         return None          # 混合 → 保守歧义
-    if affirm_evidence:
+    if has_affirm:
         return "affirm"
-    if deny_evidence:
+    if has_deny:
         return "deny"
     return None              # 无命中
 

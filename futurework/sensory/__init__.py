@@ -18,7 +18,12 @@ from futurework.sensory.facial import (
     HeadPoseAnalyzer,
     SimulatedCamera,
 )
-from futurework.sensory.fusion import MultimodalFusionEngine, WorkingMemory
+from futurework.sensory.fusion import (
+    MultimodalFusionEngine,
+    WorkingMemory,
+    witness_log_odds,
+    witness_confidence,
+)
 from futurework.sensory.gaze import GazeTracker, SimulatedEyeTracker
 from futurework.sensory.gesture import (
     GestureInterpreter,
@@ -44,6 +49,8 @@ __all__ = [
     "SimulatedEyeTracker",
     "MultimodalFusionEngine",
     "WorkingMemory",
+    "witness_log_odds",
+    "witness_confidence",
     "TemporalAlignmentBuffer",
     "StreamingPerceptionLoop",
     "RealCameraTracker",

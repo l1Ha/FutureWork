@@ -716,20 +716,25 @@ def _modality_factor(fused: FusedSignal) -> float:
 
 def _gesture_override(fused: FusedSignal) -> Optional[str]:
     """
-    从已融合信号推断手势修正。
+    从已融合信号取回手势对意图的修正结论。
 
-    融合引擎未直接暴露手势枚举，这里通过模态存在性 + 理由文本反推，
+    融合引擎把结论写在 ``FusedSignal.gesture_hint`` 上，这里直接读——
     保持 fusion → cognition 的单向数据流（不跨层直接访问原始信号）。
+    只有手工构造、没填 hint 的 FusedSignal 才回退到按理由文本反推；
+    反推必须**逐行**匹配：把所有行拼在一起再找关键词，会让"点头的行
+    含'一致'、手势的行含'捏合'"被误读成确认。
     """
+    if fused.gesture_hint is not None:
+        return fused.gesture_hint
     if ModalityType.GESTURE not in fused.modalities_used:
         return None
-    rationale = " ".join(fused.rationale)
-    if "安全停止" in rationale:
-        return "stop"
-    if "捏合" in rationale and "一致" in rationale:
-        return "confirm"
-    if "握拳" in rationale:
-        return "undo"
+    for line in fused.rationale:
+        if "安全停止" in line:
+            return "stop"
+        if "捏合" in line and "一致" in line:
+            return "confirm"
+        if "握拳" in line and "一致" in line:
+            return "undo"
     return None
 
 

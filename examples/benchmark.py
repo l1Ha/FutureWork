@@ -184,19 +184,26 @@ def benchmark_multimodal_gain() -> dict:
         ))
 
     agreeing = [run(p, nod=True) for p in affirm]
-    conflicting = [run(p, nod=True, shake=True) for p in affirm]
+    # 真正的反驳证据：嘴上说是、头在摇
+    contradicting = [run(p, shake=True) for p in affirm]
+    # 犹豫：点头与摇头同时出现——不是极性证据，后验不变，靠离散规则停手
+    hesitating = [run(p, nod=True, shake=True) for p in affirm]
 
     agree_conf = statistics.mean(f.confidence for f in agreeing)
-    conflict_conf = statistics.mean(f.confidence for f in conflicting)
-    flagged = sum(1 for f in conflicting if f.requires_confirmation)
+    conflict_conf = statistics.mean(f.confidence for f in contradicting)
+    hesitate_conf = statistics.mean(f.confidence for f in hesitating)
+    flagged = sum(1 for f in contradicting if f.requires_confirmation)
+    hesitate_flagged = sum(1 for f in hesitating if f.requires_confirmation)
     agree_flagged = sum(1 for f in agreeing if f.requires_confirmation)
 
     return {
         "agree_confidence": agree_conf,
         "conflict_confidence": conflict_conf,
+        "hesitate_confidence": hesitate_conf,
         "gap": agree_conf - conflict_conf,
         "conflict_detected": flagged,
-        "total": len(conflicting),
+        "hesitate_detected": hesitate_flagged,
+        "total": len(contradicting),
         "false_alarms": agree_flagged,
     }
 
@@ -237,12 +244,15 @@ def main() -> int:
     print(f"\n【多模态增益：分歧检出】")
     print(f"  语音肯定 + 点头（一致） → 置信度 {gain['agree_confidence']:.3f}，"
           f"其中 {gain['false_alarms']}/{gain['total']} 次仍要求确认")
-    print(f"  语音肯定 + 点头摇头（矛盾） → 置信度 {gain['conflict_confidence']:.3f}，"
+    print(f"  语音肯定 + 摇头（矛盾） → 置信度 {gain['conflict_confidence']:.3f}，"
           f"{gain['conflict_detected']}/{gain['total']} 次转为追问")
+    print(f"  语音肯定 + 点头摇头（犹豫） → 置信度 {gain['hesitate_confidence']:.3f}，"
+          f"{gain['hesitate_detected']}/{gain['total']} 次转为追问")
     print(f"  分歧落差 → {gain['gap']:.3f}")
     print(f"  说明：多模态的价值不在'总是更准'——对已经说清的话，")
     print(f"        再加一个点头不会让理解更对。真正的价值是发现矛盾：")
-    print(f"        身体在说'是'而嘴里在说'不'时，系统该停下问一句。")
+    print(f"        嘴上说'是'而头在摇时，后验从 0.998 掉到 0.56，系统该停下问一句。")
+    print(f"        点头摇头同时出现是犹豫而非反驳证据：后验不变，停手由离散规则触发。")
 
     # ---- 分阶段耗时 ----
     session = TextSession(workdir=workdir)
